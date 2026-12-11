@@ -6,6 +6,9 @@ import SwiftUI
 import Carbon.HIToolbox
 import ApplicationServices
 import UniformTypeIdentifiers
+import Combine
+import Speech
+import AVFoundation
 
 // MARK: - Debug log (~/Library/Logs/Margin.log)
 
@@ -261,6 +264,124 @@ final class HotKeys {
     }
 }
 
+// MARK: - Voice notes (on-device speech-to-text)
+
+final class VoiceRecorder: ObservableObject {
+    @Published var isRecording = false
+    @Published var partial = ""
+    @Published var error: String?
+    /// Fires once with the full transcript when a recording ends.
+    let finished = PassthroughSubject<String, Never>()
+
+    private let engine = AVAudioEngine()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private let recognizer = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+
+    func toggle() { isRecording ? stop() : start() }
+
+    func start() {
+        error = nil
+        SFSpeechRecognizer.requestAuthorization { status in
+            DispatchQueue.main.async {
+                guard status == .authorized else {
+                    self.error = "Speech recognition is off for Margin. Turn it on in System Settings → Privacy & Security → Speech Recognition."
+                    mlog("speech auth: \(status.rawValue)")
+                    return
+                }
+                AVCaptureDevice.requestAccess(for: .audio) { ok in
+                    DispatchQueue.main.async {
+                        if ok { self.begin() } else {
+                            self.error = "Microphone access is off for Margin. Turn it on in System Settings → Privacy & Security → Microphone."
+                            mlog("mic denied")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func begin() {
+        guard let recognizer, recognizer.isAvailable else {
+            error = "Speech recognition isn't available right now."
+            return
+        }
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        req.addsPunctuation = true
+        if recognizer.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+        request = req
+
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 1024, format: input.outputFormat(forBus: 0)) { buf, _ in
+            req.append(buf)
+        }
+        engine.prepare()
+        do { try engine.start() } catch {
+            self.error = "Couldn't start the microphone: \(error.localizedDescription)"
+            mlog("engine start failed: \(error)")
+            return
+        }
+        partial = ""
+        isRecording = true
+        mlog("voice: recording (on-device=\(req.requiresOnDeviceRecognition))")
+
+        task = recognizer.recognitionTask(with: req) { [weak self] result, err in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let r = result {
+                    self.partial = r.bestTranscription.formattedString
+                    if r.isFinal { self.complete() }
+                }
+                if let err {
+                    mlog("voice: recognition ended: \(err.localizedDescription)")
+                    self.complete()
+                }
+            }
+        }
+    }
+
+    private func stopAudio() {
+        if engine.isRunning { engine.stop() }
+        engine.inputNode.removeTap(onBus: 0)
+        request?.endAudio()
+    }
+
+    /// Stop listening; the final transcript arrives via `finished`.
+    func stop() {
+        stopAudio()
+        isRecording = false
+        // Safety net in case the recognizer never sends a final result.
+        let current = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            if let self, self.task != nil, self.task === current { self.complete() }
+        }
+    }
+
+    private func complete() {
+        guard task != nil else { return }
+        stopAudio()
+        task = nil
+        request = nil
+        isRecording = false
+        let text = partial
+        partial = ""
+        mlog("voice: transcript \(text.count) chars")
+        finished.send(text)
+    }
+
+    /// Stop without delivering anything (window closed or note already saved).
+    func cancel() {
+        task?.cancel()
+        task = nil
+        stopAudio()
+        request = nil
+        isRecording = false
+        partial = ""
+    }
+}
+
 // MARK: - Capture window
 
 final class KeyPanel: NSPanel {
@@ -280,6 +401,7 @@ struct CaptureView: View {
 
     @State private var note = ""
     @State private var didSave = false
+    @StateObject private var voice = VoiceRecorder()
     @FocusState private var noteFocused: Bool
 
     var body: some View {
@@ -309,14 +431,36 @@ struct CaptureView: View {
                     .font(.caption).foregroundStyle(.orange)
             }
 
-            TextField("Add your note…", text: $note, axis: .vertical)
-                .textFieldStyle(.roundedBorder)
-                .lineLimit(3...10)
-                .focused($noteFocused)
-                .onSubmit(save)
+            HStack(alignment: .top, spacing: 8) {
+                TextField("Add your note… or press ⌘R to speak it", text: $note, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(3...10)
+                    .focused($noteFocused)
+                    .onSubmit(save)
+                Button { voice.toggle() } label: {
+                    Image(systemName: voice.isRecording ? "stop.circle.fill" : "mic.circle.fill")
+                        .font(.system(size: 26))
+                        .foregroundStyle(voice.isRecording ? Color.red : Color.accentColor)
+                        .symbolEffect(.pulse, isActive: voice.isRecording)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("r", modifiers: .command)
+                .help(voice.isRecording ? "Stop recording (⌘R)" : "Record a voice note (⌘R)")
+            }
+
+            if voice.isRecording {
+                HStack(alignment: .top, spacing: 6) {
+                    Circle().fill(Color.red).frame(width: 7, height: 7).padding(.top, 5)
+                    Text(voice.partial.isEmpty ? "Listening…" : voice.partial)
+                        .font(.callout).italic().foregroundStyle(.secondary)
+                }
+            }
+            if let err = voice.error {
+                Text(err).font(.caption).foregroundStyle(.orange)
+            }
 
             HStack {
-                Text("↩ save   ⌥↩ new line   esc cancel").font(.caption2).foregroundStyle(.tertiary)
+                Text("↩ save   ⌘R voice   ⌥↩ new line   esc cancel").font(.caption2).foregroundStyle(.tertiary)
                 Spacer()
                 Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
                 Button("Save", action: save).keyboardShortcut(.defaultAction)
@@ -325,11 +469,23 @@ struct CaptureView: View {
         .padding(.horizontal, 20).padding(.top, 26).padding(.bottom, 18)
         .frame(width: 540)
         .onAppear { DispatchQueue.main.async { noteFocused = true } }
+        .onReceive(voice.finished) { appendSpoken($0) }
+        .onDisappear { voice.cancel() }
+    }
+
+    func appendSpoken(_ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        note = note.trimmingCharacters(in: .whitespaces).isEmpty ? t : note + " " + t
     }
 
     func save() {
         guard !didSave else { return }
         didSave = true
+        if voice.isRecording {          // Enter while still talking: keep what was heard so far
+            appendSpoken(voice.partial)
+            voice.cancel()
+        }
         let p = page.trimmingCharacters(in: .whitespaces)
         onSave(Clip(quote: quote.trimmingCharacters(in: .whitespacesAndNewlines),
                     source: source.trimmingCharacters(in: .whitespaces).isEmpty ? captured.app : source,
@@ -470,6 +626,141 @@ struct LibraryView: View {
     }
 }
 
+// MARK: - MCP server (run as `Margin --mcp`; lets Claude Code read your notes)
+
+enum MCPServer {
+    static let tools: [[String: Any]] = [
+        tool("list_sources",
+             "List every book, PDF or web page that has notes in Margin, with note counts and the date of the latest note.",
+             [:], []),
+        tool("search_notes",
+             "Search highlights and notes (case-insensitive) across all sources. Optionally limit to one source.",
+             ["query": ["type": "string", "description": "Words to look for in the quote, note or source name"],
+              "source": ["type": "string", "description": "Optional: only search this source (partial name is fine)"],
+              "limit": ["type": "integer", "description": "Max results (default 25)"]],
+             ["query"]),
+        tool("get_source_notes",
+             "Get every highlight and note for one book / PDF / web page, oldest first. Partial names match.",
+             ["source": ["type": "string", "description": "Source name, e.g. 'Made to Stick'"]],
+             ["source"]),
+        tool("recent_notes",
+             "Get the most recent highlights and notes across all sources, newest first.",
+             ["limit": ["type": "integer", "description": "How many (default 10)"]],
+             []),
+    ]
+
+    static func tool(_ name: String, _ desc: String, _ props: [String: Any], _ required: [String]) -> [String: Any] {
+        ["name": name, "description": desc, "annotations": ["readOnlyHint": true],
+         "inputSchema": ["type": "object", "properties": props, "required": required] as [String: Any]]
+    }
+
+    static func loadClips() -> [Clip] {
+        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Margin/notes.json")
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        return (try? dec.decode([Clip].self, from: data)) ?? []
+    }
+
+    static func render(_ clips: [Clip], showSource: Bool = true) -> String {
+        clips.map { c in
+            var lines: [String] = []
+            var head = showSource ? "**\(c.source)**" : ""
+            if let p = c.page { head += head.isEmpty ? "p. \(p)" : " · p. \(p)" }
+            let stamp = ISO8601DateFormatter().string(from: c.date)
+            lines.append(head.isEmpty ? stamp : "\(head) · \(stamp)")
+            if !c.quote.isEmpty { lines.append(c.quote.split(separator: "\n", omittingEmptySubsequences: false).map { "> \($0)" }.joined(separator: "\n")) }
+            if !c.note.isEmpty { lines.append("Note: \(c.note)") }
+            if let u = c.url { lines.append("Link: \(u)") } else if let f = c.filePath { lines.append("File: \(f)") }
+            return lines.joined(separator: "\n")
+        }.joined(separator: "\n\n---\n\n")
+    }
+
+    static func matches(_ c: Clip, source: String) -> Bool {
+        c.source.localizedCaseInsensitiveContains(source)
+    }
+
+    static func call(_ name: String, _ args: [String: Any]) -> (String, Bool) {
+        let clips = loadClips()
+        let limit = (args["limit"] as? Int) ?? (args["limit"] as? String).flatMap(Int.init)
+        switch name {
+        case "list_sources":
+            if clips.isEmpty { return ("No notes saved yet.", false) }
+            let groups = Dictionary(grouping: clips, by: \.source)
+            let rows = groups.map { (src, cs) -> (String, Int, Date) in (src, cs.count, cs.map(\.date).max()!) }
+                .sorted { $0.2 > $1.2 }
+                .map { "- \($0.0) — \($0.1) note\($0.1 == 1 ? "" : "s"), latest \($0.2.formatted(date: .abbreviated, time: .omitted))" }
+            return ("\(clips.count) notes across \(groups.count) sources:\n" + rows.joined(separator: "\n"), false)
+
+        case "search_notes":
+            guard let q = (args["query"] as? String)?.trimmingCharacters(in: .whitespaces), !q.isEmpty else {
+                return ("`query` is required.", true)
+            }
+            let src = (args["source"] as? String) ?? ""
+            let words = q.lowercased().split(separator: " ").map(String.init)
+            let hits = clips.filter { c in
+                (src.isEmpty || matches(c, source: src)) &&
+                words.allSatisfy { w in [c.quote, c.note, c.source].contains { $0.lowercased().contains(w) } }
+            }.sorted { $0.date > $1.date }.prefix(limit ?? 25)
+            return hits.isEmpty ? ("No notes match \"\(q)\".", false)
+                                : ("\(hits.count) match(es):\n\n" + render(Array(hits)), false)
+
+        case "get_source_notes":
+            guard let src = args["source"] as? String, !src.isEmpty else { return ("`source` is required.", true) }
+            let hits = clips.filter { matches($0, source: src) }.sorted { $0.date < $1.date }
+            if hits.isEmpty {
+                let names = Set(clips.map(\.source)).sorted().joined(separator: ", ")
+                return ("No source matches \"\(src)\". Sources: \(names)", false)
+            }
+            let names = Set(hits.map(\.source)).sorted()
+            return ("# \(names.joined(separator: " / "))\n\(hits.count) note\(hits.count == 1 ? "" : "s")\n\n" + render(hits, showSource: names.count > 1), false)
+
+        case "recent_notes":
+            let hits = clips.sorted { $0.date > $1.date }.prefix(limit ?? 10)
+            return hits.isEmpty ? ("No notes saved yet.", false) : (render(Array(hits)), false)
+
+        default:
+            return ("Unknown tool: \(name)", true)
+        }
+    }
+
+    static func send(_ obj: [String: Any]) {
+        guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else { return }
+        FileHandle.standardOutput.write(d + Data("\n".utf8))
+    }
+
+    static func run() -> Never {
+        while let line = readLine() {
+            guard let data = line.data(using: .utf8),
+                  let msg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let id = msg["id"] else { continue }       // notifications need no reply
+            let method = msg["method"] as? String ?? ""
+            let params = msg["params"] as? [String: Any] ?? [:]
+            var resp: [String: Any] = ["jsonrpc": "2.0", "id": id]
+            switch method {
+            case "initialize":
+                resp["result"] = [
+                    "protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18",
+                    "capabilities": ["tools": [String: Any]()],
+                    "serverInfo": ["name": "margin", "version": "1.1"],
+                    "instructions": "Margin holds the user's reading highlights and notes (quotes from books, PDFs and web pages, each with a personal note, source, page and date). Use list_sources to see what's there, then search_notes or get_source_notes.",
+                ] as [String: Any]
+            case "ping":
+                resp["result"] = [String: Any]()
+            case "tools/list":
+                resp["result"] = ["tools": tools]
+            case "tools/call":
+                let (text, isError) = call(params["name"] as? String ?? "", params["arguments"] as? [String: Any] ?? [:])
+                resp["result"] = ["content": [["type": "text", "text": text]], "isError": isError] as [String: Any]
+            default:
+                resp["error"] = ["code": -32601, "message": "Method not found: \(method)"] as [String: Any]
+            }
+            send(resp)
+        }
+        exit(0)
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -600,6 +891,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func quit() { NSApp.terminate(nil) }
 }
+
+if CommandLine.arguments.contains("--mcp") { MCPServer.run() }
 
 let app = NSApplication.shared
 let delegate = AppDelegate()
